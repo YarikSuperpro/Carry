@@ -31,6 +31,9 @@ local session_ask_to_close_timeout = 60 --Maximum handoff wait (seconds)
 local session_ask_to_close_attempts = 10 --Publish attempts per message
 local session_ask_to_close_retry_delay = 0.03 --Publish retry delay (seconds)
 local session_limit_seconds = 300 --Ownership expiry (seconds)
+local last_stand_before_expiry = 20 --Last Stand lead time (seconds)
+local last_stand_attempts = 1 --Last Stand total attempts
+local last_stand_retry_delay = 1 --Last Stand retry delay (seconds)
 local StartingSize = 1024 --Initial write buffer size (bytes)
 local max_opcodes = 255 --Callback array capacity
 
@@ -81,6 +84,7 @@ local DefaultCallback = table.create(max_opcodes)::{[number]:PlrArgFunction}
 local CleanseCallback = table.create(max_opcodes)::{[number]:PlrArgFunction}
 local UnexpectedCarry = {}::{[Player]:{[number]:buffer}}
 local Sessions = {}::{[number]:Player}
+local Session_LastWrite = {}::{[number]:number}
 local Session_Target = {}::{[number]:Player}
 local Session_WritingSave = {}::{[number]:true}
 local Session_Closed_signal = {}::{[number]:thread}
@@ -113,6 +117,7 @@ end
 local CleanseRuntimeData = function(Plr:Player,UserId:number):()
 	UnexpectedCarry[Plr]=nil
 	Sessions[UserId]=nil
+	Session_LastWrite[UserId]=nil
 	for _,v in CleanseCallback do v(Plr) end
 end
 
@@ -157,12 +162,35 @@ end
 
 local PlayerAdded_func:(plr:Player)->()
 
-local AttemptCloseSession = function(plr:Player,UserId:number):()
+local LastStand = function(plr:Player,UserId:number,key:string,list:{number}):()
+	AutoUpdate_thread[UserId]=nil
+	if Session_WritingSave[UserId] or (Sessions[UserId]~=plr) then return end
+	Session_WritingSave[UserId]=true
+	local func = function(_,metadata:DataStoreKeyInfo?):any
+		if (not metadata) or (GetMetadata(metadata).JobId~=JobId) then return end
+		return GetPlayerDataBuffer(plr),list
+	end
+	local try
+	for attempt=1,last_stand_attempts do
+		try=pcall(UpdateAsync,PlayerData,key,func)
+		if try or Session_Target[UserId] then break end
+		if attempt<last_stand_attempts then task.wait(last_stand_retry_delay) end
+	end
+	if try then
+		CleanseRuntimeData(plr,UserId)
+		local job = Session_CloseRequests[UserId]
+		Session_CloseRequests[UserId]=nil
+		if job then task.spawn(ReplyClosed,job,UserId) end
+	end
+	Session_WritingSave[UserId]=nil
+	local Target = Session_Target[UserId]
+	if Target then task.spawn(PlayerAdded_func,Target) end
+end
+
+local AttemptCloseSession = function(plr:Player,UserId:number,key:string,list:{number}):()
 	if Session_WritingSave[UserId] or (Sessions[UserId]~=plr) then return end
 	Session_WritingSave[UserId]=true
 	AutoUpdate_thread[UserId]=nil
-	local key = tostring(UserId)
-	local list = {UserId}
 	local func = function(_,metadata:DataStoreKeyInfo?):any
 		if (not metadata) or (GetMetadata(metadata).JobId~=JobId) then return end
 		return GetPlayerDataBuffer(plr),list
@@ -187,18 +215,24 @@ local AttemptCloseSession = function(plr:Player,UserId:number):()
 	local Target = Session_Target[UserId]
 	if Target then
 		task.spawn(PlayerAdded_func,Target)
+	elseif not try then
+		local remaining = Session_LastWrite[UserId]+session_limit_seconds-GetServerTimeNow(workspace)
+		if remaining>=last_stand_before_expiry then
+			AutoUpdate_thread[UserId]=task.delay(remaining-last_stand_before_expiry,LastStand,plr,UserId,key,list)
+		end
 	end
 end
 
-local AutoUpdate:(plr:Player,UserId:number,list:{number})->()
-AutoUpdate = function(plr:Player,UserId:number,list:{number}):()
+local AutoUpdate:(plr:Player,UserId:number,key:string,list:{number})->()
+AutoUpdate = function(plr:Player,UserId:number,key:string,list:{number}):()
 	AutoUpdate_thread[UserId]=nil
 	if Session_WritingSave[UserId] then return end
 	Session_WritingSave[UserId]=true
-	local key = tostring(UserId)
+	local writtenAt:number
 	local func = function(value:buffer?,metadata:DataStoreKeyInfo?):any
 		if (not metadata) or (GetMetadata(metadata).JobId~=JobId) then return end
-		return GetPlayerDataBuffer(plr),list,{JobId=JobId,Set=GetServerTimeNow(workspace)}
+		writtenAt=GetServerTimeNow(workspace)
+		return GetPlayerDataBuffer(plr),list,{JobId=JobId,Set=writtenAt}
 	end
 	local try,value = pcall(UpdateAsync,PlayerData,key,func)
 	if not try then
@@ -227,16 +261,18 @@ AutoUpdate = function(plr:Player,UserId:number,list:{number}):()
 		CleanseRuntimeData(plr,UserId)
 		LoadData(Target,value)
 		Sessions[UserId]=Target
-		AutoUpdate_thread[UserId]=task.delay(AutoSave_delay,AutoUpdate,Target,UserId,list)
+		Session_LastWrite[UserId]=writtenAt
+		AutoUpdate_thread[UserId]=task.delay(AutoSave_delay,AutoUpdate,Target,UserId,key,list)
 		Session_WritingSave[UserId]=nil
 		for _,callback in PlayerDataLoaded do callback(Target) end
 		return
 	end
+	if try then Session_LastWrite[UserId]=writtenAt end
 	Session_WritingSave[UserId]=nil
 	if Session_Target[UserId] then
-		AutoUpdate_thread[UserId]=task.delay(AutoSave_delay,AutoUpdate,(if try then Target else plr),UserId,list)
+		AutoUpdate_thread[UserId]=task.delay(AutoSave_delay,AutoUpdate,(if try then Target else plr),UserId,key,list)
 	else
-		AttemptCloseSession(Sessions[UserId],UserId)
+		AttemptCloseSession(Sessions[UserId],UserId,key,list)
 	end
 end::typeof(AutoUpdate)
 
@@ -250,6 +286,7 @@ PlayerAdded_func = function(plr:Player):()
 	local key = tostring(UserId)
 	local list = {UserId}
 	local previous = Sessions[UserId]
+	local writtenAt:number
 	local try,data
 	local blockedJob:string?
 	local blockedUntil:number
@@ -272,6 +309,7 @@ PlayerAdded_func = function(plr:Player):()
 			end
 		end
 		if not value then value=Empty end
+		writtenAt=now
 		return value,list,{JobId=JobId,Set=now}
 	end
 	for i=0,retry_establish_session_limit do
@@ -300,7 +338,8 @@ PlayerAdded_func = function(plr:Player):()
 		if previous then CleanseRuntimeData(previous,UserId) end
 		LoadData(Target,data)
 		Sessions[UserId]=Target
-		AutoUpdate_thread[UserId]=task.delay(AutoSave_initial,AutoUpdate,Target,UserId,list)
+		Session_LastWrite[UserId]=writtenAt
+		AutoUpdate_thread[UserId]=task.delay(AutoSave_initial,AutoUpdate,Target,UserId,key,list)
 		Session_WritingSave[UserId]=nil
 		for _,callback in PlayerDataLoaded do callback(Target) end
 		return
@@ -309,7 +348,7 @@ PlayerAdded_func = function(plr:Player):()
 	Session_Target[UserId]=nil
 	if previous then
 		Session_WritingSave[UserId]=nil
-		AttemptCloseSession(previous,UserId)
+		AttemptCloseSession(previous,UserId,key,list)
 		return
 	end
 	func = function(value:buffer?,metadata:DataStoreKeyInfo?):any
@@ -346,7 +385,7 @@ local PlayerRemoving_func = function(plr:Player):()
 	end
 	local pending = AutoUpdate_thread[UserId]
 	if pending then task.cancel(pending); AutoUpdate_thread[UserId]=nil end
-	AttemptCloseSession(Sessions[UserId],UserId)
+	AttemptCloseSession(Sessions[UserId],UserId,tostring(UserId),{UserId})
 end
 
 local Subscribe_ToldToClose = function(info:Info_Message<buffer>):()
@@ -367,7 +406,7 @@ local Subscribe_ToldToClose = function(info:Info_Message<buffer>):()
 	if pending then task.cancel(pending); AutoUpdate_thread[UserId]=nil end
 	local plr = Sessions[UserId]
 	if plr then
-		AttemptCloseSession(plr,UserId)
+		AttemptCloseSession(plr,UserId,tostring(UserId),{UserId})
 	else
 		Session_WritingSave[UserId]=true
 		local key = tostring(UserId)
@@ -476,11 +515,11 @@ local WorkerInit = function():()
 				AutoUpdate_thread[UserId]=nil
 			end
 		end
-		for UserId,plr in Sessions do task.defer(AttemptCloseSession,plr,UserId) end
+		for UserId,plr in Sessions do task.defer(AttemptCloseSession,plr,UserId,tostring(UserId),{UserId}) end
 		task.wait()
 		while true do
 			if not (next(Sessions) or next(Session_WritingSave)) then break end
-			task.wait(0.1)
+			task.wait()
 		end
 	end)
 	for _,plr in Players:GetPlayers() do task.defer(PlayerAdded_func,plr) end
